@@ -30,7 +30,7 @@ class OrganizerTests(unittest.TestCase):
   self.file('Test/[G] Test - 01 [1080p].nfo',b'<episodedetails/>')
   self.file('Test/[G] Test - 01 [1080p]-thumb.jpg',b'picture')
   self.file('Test/[G] Test - 01 [1080p].trickplay/320/0.jpg',b'trickplay')
-  p=self.plan(); self.assertEqual(len(p['entries']),3)
+  p=self.plan(); self.assertEqual(len(p['entries']),4)
   self.assertEqual(p['inventory']['counts']['jellyfin_nfo'],1)
   self.assertEqual(p['inventory']['counts']['jellyfin_trickplay'],1)
   self.assertFalse((self.src/'Shows').exists()); self.assertFalse((self.src/'Movies').exists()); self.assertFalse((self.src/'Test'/'Season 01').exists())
@@ -105,7 +105,7 @@ class OrganizerTests(unittest.TestCase):
   for e in plan['entries']: self.assertEqual(Path(e['destination']).parent,Path(e['source']).parent)
  def test_loose_episode_needs_existing_folder(self):
   p=self.src/'[G] Unknown Series - 01.mkv'; p.write_bytes(b'video')
-  result=self.plan(); self.assertEqual(result['entries'],[]); self.assertEqual(len(result['review']),1)
+  result=o.make_plan(self.src,movies_root=self.movies,allow_new=False); self.assertEqual(result['entries'],[]); self.assertEqual(len(result['review']),1)
  def test_detected_movie_goes_to_existing_movies(self):
   self.file('[G] Overlord - Sei Oukoku-hen - Movie [1080p].mkv')
   plan=self.plan(); self.assertEqual(len(plan['entries']),1)

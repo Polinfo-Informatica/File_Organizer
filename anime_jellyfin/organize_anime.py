@@ -14,6 +14,7 @@ import sys
 import stat
 import uuid
 import xml.etree.ElementTree as ET
+from naming_logic import title_key, normalize_release, folder_index, GENERIC
 
 VIDEO = {'.mkv', '.mp4', '.avi', '.m4v', '.mov', '.webm', '.ts', '.m2ts', '.wmv'}
 SIDECAR = {'.srt', '.ass', '.ssa', '.vtt', '.sub', '.idx', '.sup', '.mka', '.aac', '.ac3', '.eac3', '.dts', '.flac'}
@@ -53,7 +54,7 @@ def walk(root, skip_trickplay=True):
             if not linked(p):
                 yield p
 
-def parse_name(path, root, allow_ambiguous=False):
+def _parse_name(path, root, allow_ambiguous=False):
     """Return a candidate only; catalog season ordering still needs review."""
     bracketed = re.match(r'^\[[^\]]+\]\[(?P<title>[^\]]+)\]\[(?P<e>\d{1,4})\]', path.stem)
     if bracketed:
@@ -98,6 +99,17 @@ def parse_name(path, root, allow_ambiguous=False):
     note = 'season marker inferred; verify catalog order' if season is not None else 'season 1 assumed; verify catalog order'
     return title, season if season is not None else 1, episode, end, note
 
+def parse_name(path, root, allow_ambiguous=False):
+    try:
+        return _parse_name(path, root, allow_ambiguous)
+    except ValueError as exc:
+        if 'Unrecognized filename' not in str(exc):
+            raise
+    normalized = normalize_release(path.stem)
+    result = _parse_name(path.with_name(normalized + path.suffix), root, allow_ambiguous)
+    return (*result[:4], result[4] + '; normalized release syntax')
+
+
 def load_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8-sig'))
 
@@ -141,25 +153,33 @@ def inventory(root):
         result[kind] += 1
     return {'counts': dict(result), 'existing_series_metadata_for_review_only': existing_metadata}
 
-def existing_anime_folder(video, root, title, folder_rule):
+def existing_anime_folder(video, root, title, folder_rule, index=None, allow_new=False):
     requested = folder_rule.get('folder')
-    reserved = {'shows', 'movies'}
     if requested:
         folder = root / requested
-        if folder.parent != root or not folder.is_dir() or folder.name.casefold() in reserved:
+        if folder.parent != root or not folder.is_dir() or folder.name.casefold() in GENERIC:
             raise ValueError('Anime folder override must name an existing direct anime directory')
         return folder
+    index = index if index is not None else folder_index(root, list(walk(root)), linked)
+    matches = index.get(title_key(title), set())
+    if len(matches) > 1:
+        raise ValueError('Multiple existing folders match this series; add a folder mapping')
+    if matches:
+        return next(iter(matches))
     parts = video.relative_to(root).parts
-    if len(parts) > 1 and parts[0].casefold() not in reserved:
+    if len(parts) > 1 and parts[0].casefold() not in GENERIC:
+        # Preserve a deliberately named existing series folder.
         return root / parts[0]
-    candidate = parts[1] if len(parts) > 2 and parts[0].casefold() == 'shows' else title
-    key = lambda name: re.sub(r'[^\w]', '', name, flags=re.UNICODE).casefold()
-    matches = [d for d in root.iterdir() if d.is_dir() and not linked(d)
-               and d.name.casefold() not in reserved and not d.name.endswith('.trickplay')
-               and key(d.name) == key(candidate)]
-    if len(matches) != 1:
-        raise ValueError('No unique existing anime folder; add a folder mapping. No new folder will be created')
-    return matches[0]
+    if not allow_new:
+        raise ValueError('No unique existing anime folder; enable new anime folders or add a mapping')
+    folder = root / safe_name(title)
+    if folder.name.casefold() in GENERIC or folder.parent != root:
+        raise ValueError('Invalid new anime folder name')
+    if folder.exists() and not folder.is_dir():
+        raise ValueError('A file occupies the proposed anime folder')
+    index.setdefault(title_key(title), set()).add(folder)
+    return folder
+
 
 def movie_title(path):
     clean = re.sub(r'\[[^\]]*\]', '', path.stem).strip()
@@ -168,7 +188,7 @@ def movie_title(path):
         return None
     return match[2] or match[1]
 
-def make_plan(root, target=None, rules=None, movies_root=None):
+def make_plan(root, target=None, rules=None, movies_root=None, allow_new=True):
     root = Path(root).absolute()
     target = Path(target).absolute() if target else root
     check_path(root); check_path(target)
@@ -182,6 +202,7 @@ def make_plan(root, target=None, rules=None, movies_root=None):
         raise ValueError('An existing separate movies directory is required')
     rules = rules or {}
     files = list(walk(root))
+    index = folder_index(root, [p for p in files if p.suffix.lower() in VIDEO], linked)
     by_folder = collections.defaultdict(list)
     for p in files:
         by_folder[p.parent].append(p)
@@ -193,7 +214,15 @@ def make_plan(root, target=None, rules=None, movies_root=None):
     for video in (p for p in files if p.suffix.lower() in VIDEO):
         rel = video.relative_to(root).as_posix()
         rule = rules.get('files', {}).get(rel)
+        # Already formatted specials must remain stable on later previews.
+        if not rule and re.search(r' - especial - (?:\d{3,4}[pi]|original) \[[a-f0-9]{10}\]$', video.stem, re.I):
+            continue
+        special = bool(rule and rule.get('special'))
+        unnumbered_special = special and rule.get('episode') is None
+        fraction = str(rule.get('episode_fraction', '')) if rule else ''
         try:
+            if fraction and (not special or not re.fullmatch(r'\.\d{1,2}', fraction)):
+                raise ValueError('Invalid fractional special episode')
             folder_rule = rules.get('folders', {}).get(video.relative_to(root).parts[0], {})
             detected_movie = movie_title(video) if not rule else None
             if folder_rule.get('skip') or (rule and rule.get('skip')):
@@ -211,6 +240,8 @@ def make_plan(root, target=None, rules=None, movies_root=None):
                 folder = movies
                 stem = title
                 note = 'explicit movie rule'
+            elif unnumbered_special:
+                title, note = rule['series'], 'explicit unnumbered special rule'
             elif rule:
                 title, season, ep = rule['series'], int(rule['season']), int(rule['episode'])
                 end, note = int(rule.get('end_episode', ep)), 'explicit file rule'
@@ -233,20 +264,26 @@ def make_plan(root, target=None, rules=None, movies_root=None):
                     if not re.fullmatch(r'(?:tmdbid-\d+|tvdbid-\d+|imdbid-tt\d+)', provider):
                         raise ValueError('Invalid metadata provider identifier')
                     title += f' [{provider}]'
-                if not 0 <= season <= 999 or not 1 <= ep <= end <= 9999:
-                    raise ValueError('Invalid season/episode mapping')
-                code = f'S{season:02d}E{ep:02d}' + (f'-E{end:02d}' if end > ep else '')
-                folder = existing_anime_folder(video, root, title, {**folder_rule, **(rule or {})})
+                if not unnumbered_special:
+                    if not 0 <= season <= 999 or not (0 if special else 1) <= ep <= end <= 9999:
+                        raise ValueError('Invalid season/episode mapping')
+                    if fraction and end != ep:
+                        raise ValueError('Fractional special ranges are not supported')
+                    code = f'S{season:02d}E{ep:02d}' + (f'-E{end:02d}' if end > ep else '')
+                    code += fraction
+                    if special:
+                        code += ' - especial'
+                folder = existing_anime_folder(video, root, title, {**folder_rule, **(rule or {})}, index, allow_new)
                 quality_match = re.search(r'(?<!\d)(\d{3,4}[pi])(?!\w)', video.name, re.I)
                 quality = quality_match[1].lower() if quality_match else 'original'
                 existing_label = re.search(r'\[([a-f0-9]{10})\]$', video.stem)
                 release = existing_label[1] if existing_label else hashlib.sha256(rel.encode('utf-8')).hexdigest()[:10]
-                stem = f'{title} - {code} - {quality} [{release}]'
+                stem = f'{title} - especial - {quality} [{release}]' if unnumbered_special else f'{title} - {code} - {quality} [{release}]'
             add(video, folder / (stem + video.suffix.lower()), 'video', note)
             for companion in by_folder[video.parent]:
                 suffix = companion.name[len(video.stem):]
                 same_base = companion.stem == video.stem or companion.stem.casefold().startswith(video.stem.casefold() + '.')
-                if (companion.suffix.lower() in SIDECAR and same_base) or (companion.name.casefold().startswith(video.stem.casefold()) and suffix.lower() in ('-thumb.jpg', '-thumb.png')):
+                if (companion.suffix.lower() in SIDECAR and same_base) or (companion.suffix.lower() == '.nfo' and companion.stem.casefold() == video.stem.casefold()) or (companion.name.casefold().startswith(video.stem.casefold()) and suffix.lower() in ('-thumb.jpg', '-thumb.png')):
                     add(companion, folder / (stem + suffix), 'companion', 'matched exact video basename')
         except (ValueError, KeyError) as exc:
             review.append({'source': rel, 'reason': str(exc)})
@@ -257,8 +294,8 @@ def make_plan(root, target=None, rules=None, movies_root=None):
     if bad:
         # Keep collision handling fail-closed for the complete plan.
         review.extend({'source': s, 'reason': 'Destination/source collision: select one release or map explicitly'} for s in sorted(bad))
-    return {'version': 2, 'layout': 'existing-anime-folders', 'movies_root': str(movies), 'source_root': str(root), 'target_root': str(target), 'blocked': bool(bad), 'entries': entries, 'review': review,
-            'inventory': inventory(root), 'notice': 'Filename syntax is standardized. Verify series identity and episode order against the Jellyfin metadata provider. NFO, shared artwork and trickplay are left in the source.'}
+    return {'version': 3, 'layout': 'anime-folders', 'create_directories': sorted({str(Path(e['destination']).parent) for e in entries if not Path(e['destination']).parent.exists()}), 'movies_root': str(movies), 'source_root': str(root), 'target_root': str(target), 'blocked': bool(bad), 'entries': entries, 'review': review,
+            'inventory': inventory(root), 'notice': 'Filename syntax is standardized. Verify series identity and episode order against the Jellyfin metadata provider. Matching episode NFO follows the video. Shared series metadata, artwork and trickplay stay in the source.'}
 
 def append_journal(path, row):
     with path.open('a', encoding='utf-8') as f:
@@ -272,12 +309,20 @@ def exclusive_copy(source, destination):
     shutil.copystat(source, destination)
 
 def validate_plan(plan, allow_existing=False):
-    if plan.get('version') != 2 or plan.get('layout') != 'existing-anime-folders' or plan.get('blocked'):
+    if (plan.get('version'), plan.get('layout')) not in {(2, 'existing-anime-folders'), (3, 'anime-folders')} or plan.get('blocked'):
         raise ValueError('Old layout or blocked plan; generate a fresh preview')
     source_root, target_root = Path(plan['source_root']).resolve(), Path(plan['target_root']).resolve()
     movies_root = Path(plan['movies_root']).resolve()
     if source_root != target_root or not movies_root.is_dir() or within(movies_root, source_root) or within(source_root, movies_root):
         raise ValueError('Invalid existing-folder roots')
+    new_dirs = {Path(p) for p in plan.get('create_directories', [])}
+    if new_dirs and plan.get('version') != 3:
+        raise ValueError('Old plans cannot create directories')
+    used_dirs = {Path(e['destination']).parent for e in plan['entries']}
+    for folder in new_dirs:
+        check_path(folder)
+        if not folder.is_absolute() or folder.parent != source_root or folder.name.casefold() in GENERIC or folder not in used_dirs or (folder.exists() and not folder.is_dir()):
+            raise ValueError('Invalid planned anime directory')
     targets, sources = set(), set()
     for e in plan['entries']:
         src, dst = Path(e['source']), Path(e['destination'])
@@ -287,7 +332,7 @@ def validate_plan(plan, allow_existing=False):
         if src.resolve() == dst.resolve():
             raise ValueError('Source and destination paths must differ')
         if dst.resolve().parent != movies_root:
-            if dst.parent.parent != source_root or not dst.parent.is_dir() or dst.parent.name.casefold() in {'shows', 'movies'}:
+            if dst.parent.parent != source_root or (not dst.parent.is_dir() and dst.parent not in new_dirs) or dst.parent.name.casefold() in GENERIC:
                 raise ValueError('Anime destinations must stay directly in an existing anime folder')
         sk, dk = str(src.resolve()).casefold(), str(dst.resolve()).casefold()
         if sk in sources or dk in targets or (dst.exists() and not allow_existing):
@@ -351,6 +396,8 @@ def rename_exclusive(source, destination):
 
 def apply(plan, journal, mode='move'):
     if mode != 'move':
+        if plan.get('create_directories'):
+            raise ValueError('New anime directories require fast move mode')
         return apply_legacy(plan, journal, mode)
     validate_plan(plan, allow_existing=True)
     known_copies = set()
@@ -374,6 +421,10 @@ def apply(plan, journal, mode='move'):
     journal.parent.mkdir(parents=True, exist_ok=True)
     with journal.open('x', encoding='utf-8'):
         pass
+    for value in plan.get('create_directories', []):
+        folder = Path(value)
+        check_path(folder)
+        folder.mkdir(exist_ok=True)
     for index, (entry, existing, original_id, destination_id) in enumerate(work, 1):
         src, dst = Path(entry['source']), Path(entry['destination'])
         check_path(src); check_path(dst)
@@ -461,6 +512,7 @@ def main(argv=None):
     plan.add_argument('--target', help='Must be identical to source')
     plan.add_argument('--movies', help='Existing movies folder; defaults to the sibling Movies directory')
     plan.add_argument('--rules')
+    plan.add_argument('--existing-folders-only', action='store_true')
     plan.add_argument('--output', default='logs/plan.json')
     execute = commands.add_parser('apply')
     execute.add_argument('--plan', required=True)
@@ -470,7 +522,7 @@ def main(argv=None):
     revert.add_argument('--journal', required=True)
     args = parser.parse_args(argv)
     if args.command == 'plan':
-        result = make_plan(args.source, args.target or args.source, load_json(args.rules) if args.rules else None, movies_root=args.movies)
+        result = make_plan(args.source, args.target or args.source, load_json(args.rules) if args.rules else None, movies_root=args.movies, allow_new=not args.existing_folders_only)
         output = Path(args.output).absolute()
         save_json(output, result)
         preview = output.with_suffix('.csv')
@@ -485,7 +537,14 @@ def main(argv=None):
             writer.writerows(result['review'])
         print(f"Inventory: {result['inventory']['counts']}")
         print(f"Planned files: {len(result['entries'])}; review items: {len(result['review'])}; blocked: {result['blocked']}")
-        print(f'Plan: {output}\nPreview: {preview}')
+        pending = output.parent / 'PENDENCIAS_ORGANIZACAO.txt'
+        lines = ['Files left in place for manual review', 'Plan: ' + str(output), '']
+        for item in result['review']:
+            lines.extend([item['source'], 'Reason: ' + item['reason'], ''])
+        if not result['review']:
+            lines.append('No pending files.')
+        pending.write_text('\n'.join(lines), encoding='utf-8-sig')
+        print(f'Plan: {output}\nPreview: {preview}\nPending files: {pending}')
     elif args.command == 'apply':
         journal = args.journal or str(Path(args.plan).parent / f'journal-{uuid.uuid4().hex}.jsonl')
         print(f'Journal: {journal}', flush=True)

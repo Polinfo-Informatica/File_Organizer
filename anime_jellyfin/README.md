@@ -1,89 +1,85 @@
 # Anime Jellyfin Organizer
 
-Python 3.10+, standard library only. Default mode: direct same-filesystem MOVE. No video copies, transcoding or file-content hashes.
+Python 3.10+, standard library only. Open **INICIAR.cmd** for the central menu.
 
-## Required layout
+## Automatic organization
 
-Episodes stay directly in their EXISTING top-level anime folders:
+The organizer uses filename rules, not a list of supported anime. New titles and episodes do not need individual exceptions when their names can be parsed.
 
-    Anime/Existing Anime Name/Series - S02E03 - 1080p [release-id].mkv
+- Recognizes `S01E03`, `1x03`, `Title - 03`, `Title Episode 03`, `Title Ep03`, `Title 03`, fansub tags, release versions, ranges, Unicode, underscore separators and common technical suffixes.
+- Recognizes season suffixes such as `Season 2`, `2nd Season`, `S2` and roman numerals II through VI. A `Season 02` parent can supply season information.
+- Without a season marker, ordinary episode numbers use season 1, explicitly noted in the preview. This is a naming inference, not a verified catalog lookup.
+- Matches existing series folders by normalized title and exact aliases found in standardized episode filenames. Multiple matches are reported for review rather than selected arbitrarily.
+- A recognized new anime can create ONE direct folder named after the series under the Anime root. Episodes remain directly inside it; no Shows or Season hierarchy is created.
+- A deliberately named existing anime parent is preserved when no other exact title match is available. Folder overrides must reference an existing direct anime folder.
+- Clear movie markers or explicit movie rules route movies to the separately configured, existing Movies directory.
 
-The app never creates Shows, Movies, Season folders, or new anime folders inside Anime. The existing parent folder is preserved even if its name differs from the release title. Loose episodes require a unique matching existing anime folder or a rule with folder set to an existing folder name; otherwise they remain for review.
+Examples:
 
-Movies go directly into the separate EXISTING movies directory, normally the sibling Movies directory. It must exist and may not be inside Anime. Explicit movie rules and clear '- Movie' release markers are supported. Uncertain movies/specials remain for review rather than receiving arbitrary episode numbers.
+    [Fansub] New Series - 03 [1080p].mkv
+    -> Anime/New Series/New Series - S01E03 - 1080p [release-id].mkv
 
-Old previews using the previous layout are rejected. Generate a fresh preview.
+    [Fansub] New Series Season 2 - 01 [1080p].mkv
+    -> Anime/New Series/New Series - S02E01 - 1080p [release-id].mkv
 
-## Central Windows control
+New directories are listed in the preview and created only during Apply. Use `--existing-folders-only` on the low-level plan command to retain the previous no-new-folders behavior.
 
-Open INICIAR.cmd (Run.cmd is an alias). The complete package uses Python 3.10+ and only the standard library. No pip installation is needed.
+## Companion files, including NFO
 
-1. Preview organization.
-2. Apply the latest preview with same-drive moves.
-3. Undo the latest move journal.
+An episode/movie `.nfo` with exactly the same basename as the video moves to the same destination directory and receives the video's new basename. Its contents are preserved. `tvshow.nfo`, unrelated NFO files and shared metadata are not attached to arbitrary episodes.
+
+Matching subtitles and external audio also follow the video, retaining language/track suffixes. For example:
+
+    [G] New Series - 03.mkv
+    [G] New Series - 03.nfo
+    [G] New Series - 03.pt-BR.ass
+
+All three share the new video basename after organization. The standalone image/NFO deletion option still permanently deletes NFO when explicitly chosen; it is not part of organization. Do not run that deletion option if you want to retain NFO.
+
+## Uncertain files and exceptions
+
+Every preview writes `logs/PENDENCIAS_ORGANIZACAO.txt`, listing unresolved relative file paths and the reason for each. This fixed-name report is refreshed on every preview; timestamped plan JSON and review CSV retain the corresponding snapshot. Bring this text file to the conversation to define exceptions. Uncertain videos and companions remain in their original locations.
+
+Unnumbered files, specials, fractional episodes, possible absolute numbering above 50 without a season marker, numbered sequels, unknown arcs and conflicting folder matches require review. Filename syntax cannot establish catalog identity or TMDB/TVDB episode order.
+
+`local_rules.json` is optional. Copy `rules.example.json` as a starting point. File rules under `files` use paths relative to Anime and support `series`, `season`, `episode`, `end_episode`, `provider_id`, `folder` or `type: movie` with `title` and optional `year`. Folder rules under `folders` support `series`, `season`, `episode_offset`, `provider_id`, `folder`. `skip: true` excludes an item. File rules take precedence. Previously customized rules are preserved.
+
+## Central control
+
+1. Preview organization and generate pending-file report.
+2. Apply latest move plan.
+3. Undo latest move journal.
 4. Open reports.
-5. Delete images and NFO in both configured media roots.
-6. Remove empty directories without removing the media roots.
-7. Preview/delete duplicate episode releases.
-8. Audit media folders, Jellyfin library settings and the latest server log (read-only; default).
+5. Permanently delete images and NFO.
+6. Remove empty directories.
+7. Review/delete duplicate releases (higher resolution first, then known Erai-raws at equal resolution; unresolved ties stay for review).
+8. Read-only audit of media and Jellyfin settings/logs.
 9. Edit local settings.
-10. Edit local naming rules.
+10. Edit local rules.
 
-The one-off Tensei correction is intentionally not part of this tool.
+On first interactive launch enter the existing Anime and Movies roots, or copy `local_settings.example.json` to `local_settings.json`. The customized local package already includes these paths. Personal settings, exceptions, fansub provenance and reports are excluded from Git.
 
-On first interactive launch, enter existing Anime and Movies paths. For unattended use, copy local_settings.example.json to local_settings.json and edit the paths. The customized package already has the user's paths, rules and fansub provenance. These private files are excluded from Git. Source and target are the same directory; movies must use a separate existing directory.
-
-CLI examples:
-
-    python run_local.py --check
-    python run_local.py --action audit
     python run_local.py --action plan
     python run_local.py --action move --apply
+    python run_local.py --action audit
     python run_local.py --action duplicates
     python run_local.py --action duplicates --apply
-    python run_local.py --action images --apply
     python run_local.py --action empty --apply
 
-Without --apply, modifying CLI actions do not execute. The interactive menu requests APPLY, DELETE or UNDO for modifying actions. Legacy cleanup launchers explicitly pass --apply, retaining their one-click behavior. ANALISAR_JELLYFIN.cmd runs only the audit.
+Modifying CLI actions require `--apply`. Legacy cleanup launchers explicitly supply it. The interactive menu asks for APPLY, DELETE or UNDO. Generate a new plan after cleanup or editing exceptions.
 
-All logs are metadata-only reports, never video backups. Cleanup deletions are permanent; move undo does not restore deleted files. No video copying or content hashes are used by the controller. Generate a fresh move preview after cleanup.
+## Moves and safety
 
-## Duplicate releases
+Moves are same-filesystem renames with no video copy fallback, no media backups and no content hashes. Release IDs derive from pathname text only. Each file is checked by size/time/identity; destinations are never overwritten. Planned new directories are restricted to direct children of Anime. Links/junctions are rejected or skipped.
 
-Groups require matching normalized title, season and episode/range. Higher resolution wins; at equal resolution a known Erai-raws release wins over known other fansubs. Unknown/same-fansub ties remain in the review report. Local fansub_provenance.json can recover fansub labels from previous naming plans. Hardlink duplicates are detected by filesystem identity. Identical independent copies cannot be proven without reading their contents and are not automatically deleted solely for matching size. Movies are not deduplicated by guessed titles.
+Pause torrent downloads and Jellyfin scans before Apply. Journals record moves for undo, including NFO and subtitles. Undo returns files to original paths; newly created empty directories can subsequently be removed using option 6. Cleanup deletions are permanent and cannot be restored by move undo. Reports and journals contain metadata, not media backups.
 
-## Read-only audit
+Old version-1 plans remain rejected. Version-2 existing-folder plans are supported; generate a fresh version-3 plan for the new behavior. Legacy explicit copy/hardlink modes are retained only in the low-level interface and cannot create new anime directories.
 
-Lists image/NFO leftovers, empty folders, nested videos, nonstandard episode names, matching episode groups, zero-byte videos and companion files. Reads library paths and selected flags from Jellyfin options.xml plus error counts from the newest log. Server path defaults to C:\ProgramData\Jellyfin\Server and can be overridden using jellyfin_server in local settings. No database, media contents or secrets are read. Names needing review are not proof of broken media. The report is a snapshot; concurrent downloads or reorganization can change it.
-
-For lighter scans, review chapter/trickplay extraction during library scanning. Disable local NFO saving if the media directories should stay free of NFO files. Embedded titles/episode information can override the intended file naming; review those options if release titles appear in the UI. Do not delete Jellyfin databases or its metadata directory as routine cleanup. Rescan after moving files. Pause torrents and Jellyfin scanning/image generation before organizing or deleting images to avoid concurrent file changes. MKA audio and subtitles are companions, not junk.
-
-References: https://jellyfin.org/docs/general/server/media/shows/ and https://jellyfin.org/docs/general/server/media/movies/
-
-## Image/NFO cleanup
-
-Deletes only .nfo and image extensions, including JPG/JPEG/PNG/WebP/GIF/BMP/TIFF/AVIF/HEIC/ICO/SVG. Image files inside trickplay are included. Videos, subtitles, other file types and directories are excluded. Symlinks/junctions are skipped and each path is checked against the explicit roots. A report lists selected/deleted paths and failures.
-
-Deletion is permanent and has no app undo. The cleanup report is a log, not a content backup. Let Jellyfin regenerate metadata and artwork if needed. Pause metadata/image generation if you need the folders to remain free of regenerated assets. No empty-directory cleanup is performed.
-
-## Naming and catalog rules
-
-Supports S01E02, dash episode numbers, ranges, v2, season suffixes, roman numerals II through VI, bracketed releases and Unicode. A deterministic filename-path label preserves multiple releases; it does not read video contents. Only exact-basename companions follow a video. NFO and shared artwork are left unchanged by organization itself; use cleanup to remove them.
-
-Names cannot prove catalog episode ordering. Inferred seasons are marked in preview notes. Absolute numbering, named arcs, specials and ambiguous patterns can require explicit mappings. TMDB and TVDB may use different season orders.
-
-Copy rules.example.json to local_rules.json. Folder rules support series, season, episode_offset, provider_id and folder (an existing direct anime folder). File rules take precedence and support series/season/episode/end_episode/provider_id/folder, or type=movie with title/year/provider_id. skip=true excludes an item. Use verified identifiers and special episode numbers.
-
-## Checks and undo
-
-Moves use file identity, size and modification time, not content hashes. Metadata checks cannot detect changes that preserve those attributes. Cross-filesystem moves are refused; there is no automatic copy fallback. Torrent paths change after moving.
-
-Destinations are never overwritten. Journals record prepared/completed moves. Undo renames completed moves back and refuses changed identities or occupied source paths. Old copy/hardlink journals require matching originals for safe automated undo. Interrupted prepared records require manual inspection.
-
-Manual reversal: use each completed journal entry to return the destination to its original path only if that path is free. Preserve originals before removing old linked/copied output. Keep move journals if you want to undo moves. Empty folders may remain. Cleanup deletions are separate from move journals and cannot be undone by option 3.
+The audit reads selected library flags and the latest log without changing Jellyfin settings or reading its database. It reports names needing review, duplicate episode groups, metadata leftovers and extraction errors. NFO saving and trickplay generation settings may recreate deleted files; adjust them in Jellyfin if needed.
 
 ## Tests
 
     python -m unittest discover -s . -v
 
-Tests cover existing-folder layout, rejection of nested/old destinations, movies routing, no-copy moves and undo, re-running previews, naming, conflicts, Unicode, metadata association, and cleanup preserving videos/subtitles. Hardlink integration may be skipped when host permissions deny it.
+Tests cover parsing, new series without exceptions, aliases, ambiguous cases, preview without mutation, directory boundaries, fast moves/undo, NFO/subtitle association, duplicate preference and cleanup. Hardlink tests can be skipped on restricted hosts.
